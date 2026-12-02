@@ -155,13 +155,21 @@ export async function autoCloseAndRenewProject({ supabaseAdmin, project, tasks, 
   // de projet sur 12 mois avant / 6 mois après le nouveau cycle, tous projets
   // confondus, terminées comprises — c'est ce qui départage les candidats.
   const winFrom = addDays(nextStart, -365), winTo = addDays(nextStart, 183);
-  const { data: winTasks } = await supabaseAdmin.from('tasks').select('assignee_id, raci').gte('deadline', winFrom).lte('deadline', winTo);
-  const { data: winProjects } = await supabaseAdmin.from('projects').select('responsible_ids').gte('start_date', winFrom).lte('start_date', winTo);
-  const loadMap = {};
-  const bump = (id) => { if (id) loadMap[id] = (loadMap[id] || 0) + 1; };
-  (winTasks || []).forEach((t) => { bump(t.assignee_id); Object.entries(t.raci || {}).forEach(([id, r]) => { if (r === 'R' && id !== t.assignee_id) bump(id); }); });
-  (winProjects || []).forEach((p) => (p.responsible_ids || []).forEach(bump));
-  const loadOf = (id) => loadMap[id] || 0;
+  const { data: winTasks } = await supabaseAdmin.from('tasks').select('assignee_id, raci, deadline, status').gte('deadline', winFrom).lte('deadline', winTo);
+  const { data: winProjects } = await supabaseAdmin.from('projects').select('responsible_ids, start_date, end_date, status').lte('start_date', winTo).gte('end_date', winFrom);
+  const totalMap = {}, currentMap = {};
+  const bump = (map, id) => { if (id) map[id] = (map[id] || 0) + 1; };
+  const ownersOf = (t) => [...new Set([t.assignee_id, ...Object.entries(t.raci || {}).filter(([, r]) => r === 'R').map(([id]) => id)].filter(Boolean))];
+  (winTasks || []).forEach((t) => ownersOf(t).forEach((id) => {
+    bump(totalMap, id);
+    if (t.status !== 'termine' && t.deadline >= nextStart && t.deadline <= nextEnd) bump(currentMap, id);
+  }));
+  (winProjects || []).forEach((p) => (p.responsible_ids || []).forEach((id) => {
+    if (p.start_date >= winFrom) bump(totalMap, id);
+    if (p.status !== 'termine' && p.start_date <= nextEnd && p.end_date >= nextStart) bump(currentMap, id);
+  }));
+  // Critère 1 : ne pas cumuler en même temps ; critère 2 : équilibre annuel.
+  const loadOf = (id) => (currentMap[id] || 0) * 1000 + (totalMap[id] || 0);
 
   let newResponsibleIds = project.responsible_ids || [];
   let newResponsibleRotationPool = project.responsible_rotation_pool || [];

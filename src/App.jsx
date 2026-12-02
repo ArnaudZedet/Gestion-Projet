@@ -3784,6 +3784,25 @@ function ReferentApp({ session, onSignOut }) {
     return nTasks + nProjects;
   };
 
+  // Charge du moment : tâches non terminées (assignée ou "R") et projets en
+  // cours dont la personne est responsable, qui tombent sur la même période
+  // (par défaut la semaine de la date visée). Sert à ne pas empiler la même
+  // personne sur plusieurs postes en même temps.
+  const currentLoadOf = (id, targetDate, extraTasks, endDate) => {
+    if (!targetDate) return 0;
+    const from = endDate ? targetDate : startOfWeekISO(targetDate);
+    const to = endDate || addDays(from, 6);
+    const own = (t) => t.assigneeId === id || (t.raci && t.raci[id] === 'R');
+    const nTasks = [...tasks, ...(extraTasks || [])].filter(t => t.status !== 'termine' && t.deadline && t.deadline >= from && t.deadline <= to && own(t)).length;
+    const nProjects = projects.filter(p => p.status !== 'termine' && (p.responsibleIds || []).includes(id) && p.startDate && p.endDate && p.startDate <= to && p.endDate >= from).length;
+    return nTasks + nProjects;
+  };
+  // Deux critères combinés, dans l'ordre : d'abord éviter de cumuler en même
+  // temps (charge du moment), puis équilibrer sur l'année (charge totale,
+  // terminées comprises).
+  const combinedLoadOf = (id, targetDate, extraTasks, endDate) =>
+    currentLoadOf(id, targetDate, extraTasks, endDate) * 1000 + globalLoadOf(id, targetDate, extraTasks);
+
   // Tirage aléatoire "sac tournant" : chaque membre de l'équipe du projet
   // passe une fois avant qu'un nom puisse ressortir une deuxième fois.
   // rotationPool = les personnes qui n'ont pas encore été tirées dans le
@@ -3816,9 +3835,7 @@ function ReferentApp({ session, onSignOut }) {
       const load = loadFn || ((id) => {
         const weekStart = startOfWeekISO(targetDate);
         const weekEnd = addDays(weekStart, 6);
-        const weekly = tasks.filter(x => x.assigneeId === id && x.status !== 'termine' && x.deadline >= weekStart && x.deadline <= weekEnd).length;
-        // Charge annuelle globale d'abord, charge de la semaine en départage.
-        return globalLoadOf(id, targetDate) * 10 + weekly;
+        return combinedLoadOf(id, targetDate);
       });
       // La répartition de charge ne doit jamais reproposer la même personne
       // qu'avant (déjà écartée de la position 0 par l'échange anti-répétition
@@ -3946,7 +3963,7 @@ function ReferentApp({ session, onSignOut }) {
         const presentSet = await presenceFor(day);
         for (const [key, slot] of slotEntries) {
           const state = drawState[key];
-          const { assigneeId, rotationPool } = nextRotatedAssignee(state, group.cfg.teamIds, day, (id) => globalLoadOf(id, day, newTasks) * 10 + newTasks.filter(x => x.assigneeId === id && x.startDate >= startOfWeekISO(day) && x.startDate <= addDays(startOfWeekISO(day), 6)).length, presentSet);
+          const { assigneeId, rotationPool } = nextRotatedAssignee(state, group.cfg.teamIds, day, (id) => combinedLoadOf(id, day, newTasks), presentSet);
           newTasks.push({
             id: uid(), title: `${slot.label || (key === 'opening' ? 'Premier arrivé' : 'Dernier parti')} — ${group.def.label}`, description: '',
             projectId, assignMode: 'individuel', assigneeId, pool: [], raci: {},
@@ -4222,7 +4239,7 @@ function ReferentApp({ session, onSignOut }) {
         // privilégie celles qui ont le moins de projets déjà en cours sur
         // la même période, pour éviter qu'une personne cumule plusieurs
         // responsabilités de projet à la fois (charge globale sur l'année).
-        const projectLoadOf = (id) => globalLoadOf(id, nextStart);
+        const projectLoadOf = (id) => combinedLoadOf(id, nextStart, undefined, nextEnd);
         const count = projectObj.rotateResponsibleCount || newResponsibleIds.length;
         const rotated = nextRotatedAssignees(newResponsibleIds, projectObj.responsibleRotationPool, count, projectObj.teamIds, nextStart, projectLoadOf, presentSet);
         if (rotated.assigneeIds.length > 0) {

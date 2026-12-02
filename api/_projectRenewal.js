@@ -61,7 +61,7 @@ function eligibleTeam(team, membersById) {
 
 // "Sac tournant" : chaque membre de l'équipe passe une fois avant qu'un nom
 // puisse ressortir une deuxième fois.
-function nextRotatedAssignee(state, team, membersById, presentSet) {
+function nextRotatedAssignee(state, team, membersById, presentSet, loadOf) {
   const elig = eligibleTeam(team, membersById);
   if (elig.length === 0) return { assigneeId: state.assigneeId || '', rotationPool: [] };
   let pool = (state.rotationPool || []).filter((id) => elig.includes(id));
@@ -75,14 +75,18 @@ function nextRotatedAssignee(state, team, membersById, presentSet) {
     const presentIn = searchIn.filter((i) => presentSet.has(normalizeName(membersById[pool[i]]?.name)));
     if (presentIn.length > 0) searchIn = presentIn;
   }
-  const pickIdx = searchIn[0];
+  let pickIdx = searchIn[0];
+  if (loadOf) {
+    let best = Infinity;
+    searchIn.forEach((i) => { const l = loadOf(pool[i]); if (l < best) { best = l; pickIdx = i; } });
+  }
   const assigneeId = pool[pickIdx];
   const rest = [...pool.slice(0, pickIdx), ...pool.slice(pickIdx + 1)];
   return { assigneeId, rotationPool: rest };
 }
 
 // Même principe, mais pour désigner plusieurs responsables tournants à la fois.
-function nextRotatedAssignees(prevIds, prevPool, count, team, membersById, presentSet) {
+function nextRotatedAssignees(prevIds, prevPool, count, team, membersById, presentSet, loadOf) {
   const elig = eligibleTeam(team, membersById);
   if (elig.length === 0) return { assigneeIds: [], rotationPool: [] };
   const n = Math.max(1, Math.min(count, elig.length));
@@ -97,16 +101,20 @@ function nextRotatedAssignees(prevIds, prevPool, count, team, membersById, prese
       const presentCandidates = candidates.filter((id) => presentSet.has(normalizeName(membersById[id]?.name)));
       if (presentCandidates.length > 0) candidates = presentCandidates;
     }
-    const id = candidates[0];
+    let id = candidates[0];
+    if (loadOf) {
+      let best = Infinity;
+      candidates.forEach((c) => { const l = loadOf(c); if (l < best) { best = l; id = c; } });
+    }
     picked.push(id);
     pool = pool.filter((x) => x !== id);
   }
   return { assigneeIds: picked, rotationPool: pool };
 }
 
-function rotateRaciResponsible(task, team, membersById, presentSet) {
+function rotateRaciResponsible(task, team, membersById, presentSet, loadOf) {
   const currentR = Object.entries(task.raci || {}).find(([, r]) => r === 'R')?.[0] || '';
-  const { assigneeId, rotationPool } = nextRotatedAssignee({ assigneeId: currentR, rotationPool: task.rotationPool }, team, membersById, presentSet);
+  const { assigneeId, rotationPool } = nextRotatedAssignee({ assigneeId: currentR, rotationPool: task.rotationPool }, team, membersById, presentSet, loadOf);
   const raci = { ...(task.raci || {}) };
   Object.keys(raci).forEach((id) => { if (raci[id] === 'R') delete raci[id]; });
   if (assigneeId) raci[assigneeId] = 'R';
@@ -143,11 +151,23 @@ export async function autoCloseAndRenewProject({ supabaseAdmin, project, tasks, 
   const cycleWeekStart = startOfWeekISO(nextStart);
   const presentSet = await fetchSwappyPresenceAdmin(cycleWeekStart, addDays(cycleWeekStart, 6));
 
+  // Charge globale par personne : tâches (assignée ou "R") et responsabilités
+  // de projet sur 12 mois avant / 6 mois après le nouveau cycle, tous projets
+  // confondus, terminées comprises — c'est ce qui départage les candidats.
+  const winFrom = addDays(nextStart, -365), winTo = addDays(nextStart, 183);
+  const { data: winTasks } = await supabaseAdmin.from('tasks').select('assignee_id, raci').gte('deadline', winFrom).lte('deadline', winTo);
+  const { data: winProjects } = await supabaseAdmin.from('projects').select('responsible_ids').gte('start_date', winFrom).lte('start_date', winTo);
+  const loadMap = {};
+  const bump = (id) => { if (id) loadMap[id] = (loadMap[id] || 0) + 1; };
+  (winTasks || []).forEach((t) => { bump(t.assignee_id); Object.entries(t.raci || {}).forEach(([id, r]) => { if (r === 'R' && id !== t.assignee_id) bump(id); }); });
+  (winProjects || []).forEach((p) => (p.responsible_ids || []).forEach(bump));
+  const loadOf = (id) => loadMap[id] || 0;
+
   let newResponsibleIds = project.responsible_ids || [];
   let newResponsibleRotationPool = project.responsible_rotation_pool || [];
   if (project.rotate_responsible && newResponsibleIds.length > 0) {
     const count = project.rotate_responsible_count || newResponsibleIds.length;
-    const rotated = nextRotatedAssignees(newResponsibleIds, project.responsible_rotation_pool, count, project.team_ids, membersById, presentSet);
+    const rotated = nextRotatedAssignees(newResponsibleIds, project.responsible_rotation_pool, count, project.team_ids, membersById, presentSet, loadOf);
     if (rotated.assigneeIds.length > 0) {
       newResponsibleIds = rotated.assigneeIds;
       newResponsibleRotationPool = rotated.rotationPool;
@@ -193,11 +213,11 @@ export async function autoCloseAndRenewProject({ supabaseAdmin, project, tasks, 
       is_governance: t.is_governance, governance_type: t.governance_type, created_at: new Date().toISOString().slice(0, 10),
     };
     if (t.rotate_assignee && t.assign_mode === 'individuel') {
-      const { assigneeId, rotationPool } = nextRotatedAssignee({ assigneeId: t.assignee_id, rotationPool: t.rotation_pool }, project.team_ids, membersById, presentSet);
+      const { assigneeId, rotationPool } = nextRotatedAssignee({ assigneeId: t.assignee_id, rotationPool: t.rotation_pool }, project.team_ids, membersById, presentSet, loadOf);
       clone.assignee_id = assigneeId;
       clone.rotation_pool = rotationPool;
     } else if (t.rotate_assignee && t.assign_mode === 'equipe') {
-      const { raci, rotationPool } = rotateRaciResponsible({ raci: t.raci, rotationPool: t.rotation_pool }, project.team_ids, membersById, presentSet);
+      const { raci, rotationPool } = rotateRaciResponsible({ raci: t.raci, rotationPool: t.rotation_pool }, project.team_ids, membersById, presentSet, loadOf);
       clone.raci = raci;
       clone.rotation_pool = rotationPool;
     } else if (t.assign_mode === 'individuel' && newResponsibleIds[0] && t.assignee_id && (project.responsible_ids || []).includes(t.assignee_id)) {

@@ -157,16 +157,19 @@ export async function autoCloseAndRenewProject({ supabaseAdmin, project, tasks, 
   const winFrom = addDays(nextStart, -365), winTo = addDays(nextStart, 183);
   const { data: winTasks } = await supabaseAdmin.from('tasks').select('assignee_id, raci, deadline, status').gte('deadline', winFrom).lte('deadline', winTo);
   const { data: winProjects } = await supabaseAdmin.from('projects').select('responsible_ids, start_date, end_date, status').lte('start_date', winTo).gte('end_date', winFrom);
+  // Charge du moment = TOUT ce qui est encore ouvert, quelles que soient les dates.
+  const { data: openTasks } = await supabaseAdmin.from('tasks').select('assignee_id, raci').neq('status', 'termine');
+  const { data: openProjects } = await supabaseAdmin.from('projects').select('responsible_ids').neq('status', 'termine');
   const totalMap = {}, currentMap = {};
   const bump = (map, id) => { if (id) map[id] = (map[id] || 0) + 1; };
   const ownersOf = (t) => [...new Set([t.assignee_id, ...Object.entries(t.raci || {}).filter(([, r]) => r === 'R').map(([id]) => id)].filter(Boolean))];
   (winTasks || []).forEach((t) => ownersOf(t).forEach((id) => {
     bump(totalMap, id);
-    if (t.status !== 'termine' && t.deadline >= nextStart && t.deadline <= nextEnd) bump(currentMap, id);
   }));
+  (openTasks || []).forEach((t) => ownersOf(t).forEach((id) => bump(currentMap, id)));
+  (openProjects || []).forEach((p) => (p.responsible_ids || []).forEach((id) => bump(currentMap, id)));
   (winProjects || []).forEach((p) => (p.responsible_ids || []).forEach((id) => {
     if (p.start_date >= winFrom) bump(totalMap, id);
-    if (p.status !== 'termine' && p.start_date <= nextEnd && p.end_date >= nextStart) bump(currentMap, id);
   }));
   // Critère 1 : ne pas cumuler en même temps ; critère 2 : équilibre annuel.
   const loadOf = (id) => (currentMap[id] || 0) * 1000 + (totalMap[id] || 0);
